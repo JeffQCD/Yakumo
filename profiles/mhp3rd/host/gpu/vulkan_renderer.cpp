@@ -990,6 +990,7 @@ struct VulkanRenderer::Impl {
 #endif
     std::vector<VkImage> swapchain_images;
     bool vk_headless{};
+    bool is_kmsdrm{};
     std::vector<VkDeviceMemory> headless_memories;
     std::uint32_t headless_next_image{};
     VkCommandPool command_pool{};
@@ -2933,6 +2934,7 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     }
     const char *video_driver = SDL_GetCurrentVideoDriver();
     const bool is_kmsdrm = video_driver != nullptr && std::strcmp(video_driver, "kmsdrm") == 0;
+    impl.is_kmsdrm = is_kmsdrm;
     const bool use_fullscreen = !vk_headless && (player.fullscreen || is_kmsdrm);
     SDL_WindowFlags window_flags = vk_headless ? SDL_WINDOW_RESIZABLE : (SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
     if (use_fullscreen) window_flags |= SDL_WINDOW_FULLSCREEN;
@@ -3348,12 +3350,25 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     }
     if (!kHotEnv.no_direct_swapchain && !impl.gpu_compat && impl.target_format == impl.swapchain_format) {
         std::array<VkAttachmentDescription, 2> direct_att = attachments;
+        direct_att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         direct_att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         direct_att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        direct_att[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         direct_att[1].loadOp = kHotEnv.no_hw_clear ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;
         direct_att[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        VkSubpassDependency dep{};
+        dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+        dep.dstSubpass = 0u;
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         VkRenderPassCreateInfo direct_info = render_pass_info;
         direct_info.pAttachments = direct_att.data();
+        direct_info.dependencyCount = 1u;
+        direct_info.pDependencies = &dep;
         if (vkCreateRenderPass(impl.device, &direct_info, nullptr, &impl.direct_clear_pass) != VK_SUCCESS)
             impl.direct_clear_pass = VK_NULL_HANDLE;
         if (impl.direct_clear_pass != VK_NULL_HANDLE) {
@@ -3697,6 +3712,8 @@ bool VulkanRenderer::initialize(const RendererConfig &config, std::string &error
     }
 
     impl.health->started = true;
+    impl.cutout_bucket.vertices.reserve(4096u);
+    impl.cutout_bucket.indices.reserve(12288u);
 
     // Texture packs are optional too: without the GPU side, none is loaded.
     std::string replacement_error;
@@ -3951,14 +3968,20 @@ bool VulkanRenderer::Impl::create_swapchain(std::string &error) {
     update_content_rect();
     present_mode = wanted_present_mode();
 
-    std::uint32_t image_count =
-        std::max(capabilities.minImageCount, present_mode == VK_PRESENT_MODE_MAILBOX_KHR ? 3u : 2u);
+    const std::uint32_t wanted_images =
+        (present_mode == VK_PRESENT_MODE_MAILBOX_KHR || (!kHotEnv.no_direct_swapchain && !gpu_compat)) ? 3u : 2u;
+    std::uint32_t image_count = std::max(capabilities.minImageCount, wanted_images);
     if (capabilities.maxImageCount != 0u) image_count = std::min(image_count, capabilities.maxImageCount);
     // Transfer source only where offered: it is just for window captures.
     swapchain_usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         (capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
 
-    const VkSwapchainKHR old_swapchain = swapchain;
+    VkSwapchainKHR old_swapchain = swapchain;
+    if (is_kmsdrm && old_swapchain != VK_NULL_HANDLE) {
+        vkDestroySwapchainKHR(device, old_swapchain, nullptr);
+        old_swapchain = VK_NULL_HANDLE;
+        swapchain = VK_NULL_HANDLE;
+    }
     VkSwapchainCreateInfoKHR swapchain_info{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     swapchain_info.surface = surface;
     swapchain_info.minImageCount = image_count;
@@ -4856,13 +4879,7 @@ void VulkanRenderer::Impl::begin_pass(
             direct_frame_active = true;
             direct_pass_active = true;
             direct_used_this_frame = true;
-            transition(command_buffer, swapchain_images[image_index], VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-            if (!direct_depth_initialized) {
-                transition(command_buffer, direct_depth, VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depth_aspect());
-                direct_depth_initialized = true;
-            }
+            direct_depth_initialized = true;
             std::array<VkClearValue, 2> clears{};
             clears[0].color = {{0.0f, 0.0f, 0.0f,
                 (hw_clear != nullptr && hw_clear->color_black) ? hw_clear->a : 1.0f}};
@@ -4891,7 +4908,33 @@ void VulkanRenderer::Impl::begin_pass(
             return;
         }
     }
-    if (direct_frame_active) direct_cooldown = 120u;
+    if (direct_frame_active) {
+        direct_cooldown = 120u;
+        if (address == direct_target_address && (overwritten & 1u) == 0u &&
+            direct_image_index < swapchain_images.size() &&
+            (swapchain_usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u) {
+            VkImage direct_img = swapchain_images[direct_image_index];
+            transition(command_buffer, direct_img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            transition(command_buffer, target->color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            blit.srcOffsets[0] = {direct_rect.offset.x, direct_rect.offset.y, 0};
+            blit.srcOffsets[1] = {direct_rect.offset.x + static_cast<std::int32_t>(direct_rect.extent.width),
+                direct_rect.offset.y + static_cast<std::int32_t>(direct_rect.extent.height), 1};
+            blit.dstSubresource = blit.srcSubresource;
+            blit.dstOffsets[1] = {
+                static_cast<std::int32_t>(target_extent.width), static_cast<std::int32_t>(target_extent.height), 1};
+            vkCmdBlitImage(command_buffer, direct_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target->color,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &blit, VK_FILTER_LINEAR);
+            transition(command_buffer, target->color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            transition(command_buffer, direct_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        direct_frame_active = false;
+    }
     std::array<VkClearValue, 2> clears{};
     VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     const bool use_offscreen_hw_clear = hw_clear != nullptr && !kHotEnv.no_hw_clear && (overwritten & 3u) == 3u &&
@@ -6106,9 +6149,9 @@ void VulkanRenderer::Impl::prewarm_pipelines() {
 
 void VulkanRenderer::Impl::report_pipelines(bool final) {
     if (pipelines_new == 0u && !pipeline_cache_dirty) return;
-    // A burst of new pipelines (a new area, an effect seen for the first
-    // time) is reported, and the cache written, once it has settled.
-    if (!final && std::chrono::steady_clock::now() - pipeline_cache_changed < std::chrono::seconds(3)) return;
+    // Defer synchronous disk writes (pipeline_cache.bin + pipeline_keys.bin)
+    // to pause menu (hold_frame) and shutdown so active gameplay never stalls on I/O.
+    if (!final) return;
     if (pipelines_new != 0u) {
         pipelines_reported += pipelines_new;
         std::cout << "[render] " << pipelines_new << " new pipeline" << (pipelines_new == 1u ? "" : "s") << " in "
@@ -6733,7 +6776,15 @@ bool VulkanRenderer::pump_events() {
             (event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED &&
                 event.display.displayID == SDL_GetDisplayForWindow(impl_->window)))
             impl_->update_display_info();
-        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) impl_->swapchain_dirty = true;
+        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            int w = 0, h = 0;
+            SDL_GetWindowSizeInPixels(impl_->window, &w, &h);
+            if (w > 0 && h > 0 &&
+                (static_cast<std::uint32_t>(w) != impl_->swapchain_extent.width ||
+                    static_cast<std::uint32_t>(h) != impl_->swapchain_extent.height)) {
+                impl_->swapchain_dirty = true;
+            }
+        }
         // A phone turned from one landscape to the other keeps its size; only
         // the display's transform changes.
         if (event.type == SDL_EVENT_DISPLAY_ORIENTATION) impl_->swapchain_check = true;
@@ -7321,6 +7372,7 @@ void VulkanRenderer::hold_frame(bool hold) {
         }
     });
     impl.holding = true;
+    impl.report_pipelines(true);
 }
 
 SDL_Window *VulkanRenderer::window() const noexcept {
@@ -7822,6 +7874,7 @@ void VulkanRenderer::upload_frame(std::uint32_t display_address, const std::uint
     if (!impl.ready || pixels == nullptr || width == 0u || height == 0u || stride < width) return;
     if (!impl.recording) begin_frame();
     impl.end_pass();
+    impl.direct_frame_active = false;
     std::string error;
     if (impl.upload_extent.width != width || impl.upload_extent.height != height) {
         // Nothing recorded so far this frame uses the old image yet.
@@ -8452,7 +8505,6 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
     float raw_u_max = -1e30f;
     float raw_v_min = 1e30f;
     float raw_v_max = -1e30f;
-    float min_vertex_fog = 1e30f;
     bool have_uv_bounds = false;
     const std::array<float, 4> view_z_row{view_world[2], view_world[6], view_world[10], view_world[14]};
     if (direct) {
@@ -8499,39 +8551,51 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
             const std::size_t count_v = call.vertices.size();
             if (!skinned) {
                 const std::uint32_t mat_color = call.material_color;
-                const bool track_fog = fogged && !kHotEnv.no_fog_elide;
-                const float vz0 = view_z_row[0];
-                const float vz1 = view_z_row[1];
-                const float vz2 = view_z_row[2];
-                const float vz3_end = view_z_row[3] + call.fog.end;
-                const float fscale = call.fog.scale;
-                for (std::size_t i = 0u; i < count_v; ++i) {
-                    const Vertex &v = src[i];
-                    const std::uint32_t col = use_material_color ? mat_color : v.color;
-                    if ((col >> 24u) != 255u) vertices_opaque = false;
-                    const float tu = v.texcoord[0];
-                    const float tv = v.texcoord[1];
-                    if (tu < raw_u_min) raw_u_min = tu;
-                    if (tu > raw_u_max) raw_u_max = tu;
-                    if (tv < raw_v_min) raw_v_min = tv;
-                    if (tv > raw_v_max) raw_v_max = tv;
-                    if (track_fog) {
-                        const float f = (vz0 * v.position[0] + vz1 * v.position[1] + vz2 * v.position[2] + vz3_end) * fscale;
-                        if (f < min_vertex_fog) min_vertex_fog = f;
+                const bool track_uv = impl.opaque_draws && !kHotEnv.no_2bucket && merge && !impl.interpolating &&
+                    !call.through && !call.clear_mode && call.texture.enabled && call.depth.test_enabled &&
+                    call.depth.write_enabled;
+                if (track_uv) {
+                    for (std::size_t i = 0u; i < count_v; ++i) {
+                        const Vertex &v = src[i];
+                        const std::uint32_t col = use_material_color ? mat_color : v.color;
+                        if ((col >> 24u) != 255u) vertices_opaque = false;
+                        const float tu = v.texcoord[0];
+                        const float tv = v.texcoord[1];
+                        if (tu < raw_u_min) raw_u_min = tu;
+                        if (tu > raw_u_max) raw_u_max = tu;
+                        if (tv < raw_v_min) raw_v_min = tv;
+                        if (tv > raw_v_max) raw_v_max = tv;
+                        GpuVertex &g = dst[i];
+                        g.x = v.position[0];
+                        g.y = v.position[1];
+                        g.z = v.position[2];
+                        g.w = 1.0f;
+                        g.u = tu;
+                        g.v = tv;
+                        g.color = col;
+                        g.nx = v.normal[0];
+                        g.ny = v.normal[1];
+                        g.nz = v.normal[2];
                     }
-                    GpuVertex &g = dst[i];
-                    g.x = v.position[0];
-                    g.y = v.position[1];
-                    g.z = v.position[2];
-                    g.w = 1.0f;
-                    g.u = tu;
-                    g.v = tv;
-                    g.color = col;
-                    g.nx = v.normal[0];
-                    g.ny = v.normal[1];
-                    g.nz = v.normal[2];
+                    have_uv_bounds = count_v > 0u;
+                } else {
+                    for (std::size_t i = 0u; i < count_v; ++i) {
+                        const Vertex &v = src[i];
+                        const std::uint32_t col = use_material_color ? mat_color : v.color;
+                        if ((col >> 24u) != 255u) vertices_opaque = false;
+                        GpuVertex &g = dst[i];
+                        g.x = v.position[0];
+                        g.y = v.position[1];
+                        g.z = v.position[2];
+                        g.w = 1.0f;
+                        g.u = v.texcoord[0];
+                        g.v = v.texcoord[1];
+                        g.color = col;
+                        g.nx = v.normal[0];
+                        g.ny = v.normal[1];
+                        g.nz = v.normal[2];
+                    }
                 }
-                have_uv_bounds = count_v > 0u;
             } else {
                 for (std::size_t i = 0u; i < count_v; ++i) {
                     const GpuVertex converted = to_gpu(src[i]);
@@ -8663,19 +8727,10 @@ void VulkanRenderer::submit(const DrawCall &call, const GuestMemory &memory) {
         }
     }
 
-    // Wave 6.5.3 + 6.5.4: Pass fog color in push.viewport (x, y, -z) for 3D
-    // draws so ge.frag drops its dynamic Environment UBO read completely
-    // (eliminating TMU UBO stalls & restoring 4-thread QPU occupancy on V3D 4.2).
-    // When every vertex in a draw has frag_fog >= 1.0, fog is a bit-exact no-op
-    // and can be elided cleanly without breaking an already-open fogged merge.
-    bool draw_fogged = fogged;
-    if (draw_fogged && direct && !raw && !skinned && !impl.interpolating && have_uv_bounds && !kHotEnv.no_fog_elide &&
-        min_vertex_fog >= 1.0f) {
-        const bool open_fogged_same_tex = merge && impl.group.open && impl.state_known &&
-            impl.recorded.texture == texture_descriptor &&
-            (static_cast<int>(impl.recorded.push.viewport[3] + 0.5f) & 1) != 0;
-        if (!open_fogged_same_tex) draw_fogged = false;
-    }
+    // Wave 6.5.3: Pass fog color in push.viewport (x, y, -z) for 3D draws so
+    // ge.frag drops its dynamic Environment UBO read completely; Vertex-Folded
+    // Fog (kVertFoldFog) folds fog into ge.vert without breaking draw merges.
+    const bool draw_fogged = fogged;
     if (call.through) {
         push.viewport = {static_cast<float>(kPspWidth), static_cast<float>(kPspHeight), 1.0f, 0.0f};
     } else if (draw_fogged) {
