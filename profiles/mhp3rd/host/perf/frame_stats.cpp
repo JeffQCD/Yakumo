@@ -202,10 +202,17 @@ std::string format_stalls(const StallTallies &tallies, double frames, bool per_f
 
 } // namespace
 
-bool alternate_off(NewPath path) {
+namespace detail {
+
+bool g_alternate_active = false;
+bool g_split_active = std::getenv("MHP3RD_TRACE_RENDER") != nullptr;
+
+bool alternate_off_slow(NewPath path) {
     const Alternate &value = alternate();
     return value.off && (value.paths & (1u << static_cast<std::uint32_t>(path))) != 0u;
 }
+
+} // namespace detail
 
 const char *stall_name(Stall kind) {
     switch (kind) {
@@ -347,11 +354,6 @@ void report_split(double frames) {
 }
 
 } // namespace
-
-bool split_enabled() noexcept {
-    static const bool enabled = std::getenv("MHP3RD_TRACE_RENDER") != nullptr;
-    return enabled;
-}
 
 std::uint64_t split_ticks() noexcept {
 #if defined(__aarch64__) && !defined(_MSC_VER)
@@ -562,7 +564,10 @@ void end_frame(std::uint64_t virtual_us, bool presented) {
                   << std::endl;
 
     s.window_start = now;
-    if (alternate().paths != 0u) alternate().off = !alternate().off;
+    if (alternate().paths != 0u) {
+        alternate().off = !alternate().off;
+        detail::g_alternate_active = alternate().off;
+    }
     s.window_virtual_us = virtual_us;
     s.frames = 0u;
     s.frame_sum_ms = 0.0;

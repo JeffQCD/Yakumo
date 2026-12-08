@@ -155,15 +155,23 @@ void decode_raw_vertex() {
 }
 #endif
 
-layout(location = 0) out vec2 frag_texcoord;
-layout(location = 1) out vec4 frag_color;
-layout(location = 2) out vec3 frag_specular;
-layout(location = 3) out float frag_fog;
+layout(location = 0) out highp vec2 frag_texcoord;
+layout(location = 1) out mediump vec4 frag_color;
+layout(location = 2) out mediump vec3 frag_specular;
+layout(location = 3) out mediump float frag_fog;
 // Through-mode tiles: the texture coordinates the tile may sample, as min.xy,
 // max.xy. The vertex carries them in texels, in in_normal.xy and
 // (in_normal.z, in_position.w), which through-mode vertices do not use
 // otherwise; see clamp_through_quads() in vulkan_renderer.cpp.
-layout(location = 4) flat out vec4 frag_uv_rect;
+layout(location = 4) flat out highp vec4 frag_uv_rect;
+
+// Specialization constants (0 / true / false / 15 = dynamic fallback).
+// kVertMode: 0 dynamic, 1 3D unlit, 2 3D lit, 3 2D through.
+layout(constant_id = 0) const int kVertMode = 0;
+layout(constant_id = 1) const bool kVertFog = true;
+layout(constant_id = 2) const bool kLightDirOnly = false;
+layout(constant_id = 3) const int kLightMask = 15;
+layout(constant_id = 4) const int kVertFoldFog = 0;
 
 layout(push_constant) uniform Push {
     mat4 transform;      // WVP, or identity for through vertices
@@ -205,15 +213,12 @@ layout(set = 1, binding = 1) uniform Object {
 // the spot cone. The material update mask makes the vertex colour stand in for
 // the ambient (bit 0), diffuse (bit 1) and specular (bit 2) material colours;
 // a vertex without a colour keeps the material ones.
-void light_vertex(out vec4 color, out vec3 separate_specular) {
+void light_vertex(out mediump vec4 color, out mediump vec3 separate_specular) {
     int mask = int(object.flags.w + 0.5);
     bool has_color = object.flags.y > 0.5;
     vec4 ambient_material = (has_color && (mask & 1) != 0) ? in_color : object.material_ambient;
     vec3 diffuse_material = (has_color && (mask & 2) != 0) ? in_color.rgb : object.material_diffuse.rgb;
-    vec3 specular_material = (has_color && (mask & 4) != 0) ? in_color.rgb : object.material_specular.rgb;
-    float power = object.emissive.w;
 
-    vec3 world_position = (object.world * vec4(in_position.xyz, 1.0)).xyz;
     // Skinned normals come out of the bone matrices far from unit length, so
     // the GE's normalisation after the transform matters.
     vec3 normal = mat3(object.world) * in_normal;
@@ -222,8 +227,29 @@ void light_vertex(out vec4 color, out vec3 separate_specular) {
     if (object.material_specular.w > 0.5) normal = -normal;
 
     vec3 sum = object.emissive.rgb + lighting.ambient.rgb * ambient_material.rgb;
+    if (kLightDirOnly) {
+        for (int i = 0; i < 4; ++i) {
+            if ((kLightMask & (1 << i)) == 0) continue;
+            if (lighting.light_position[i].w < 0.5) continue;
+            vec3 to_light = lighting.light_position[i].xyz;
+            float lsq = dot(to_light, to_light);
+            to_light = lsq > 0.0 ? to_light * inversesqrt(lsq) : vec3(0.0, 0.0, 1.0);
+            float diffuse = max(dot(normal, to_light), 0.0);
+            sum += lighting.light_ambient[i].rgb * ambient_material.rgb +
+                   lighting.light_diffuse[i].rgb * diffuse_material * diffuse;
+        }
+        float alpha = lighting.ambient.a * ambient_material.a;
+        separate_specular = vec3(0.0);
+        color = clamp(vec4(sum, alpha), 0.0, 1.0);
+        return;
+    }
+
+    vec3 specular_material = (has_color && (mask & 4) != 0) ? in_color.rgb : object.material_specular.rgb;
+    float power = object.emissive.w;
+    vec3 world_position = (object.world * vec4(in_position.xyz, 1.0)).xyz;
     vec3 specular = vec3(0.0);
     for (int i = 0; i < 4; ++i) {
+        if ((kLightMask & (1 << i)) == 0) continue;
         if (lighting.light_position[i].w < 0.5) continue;
         int type = int(lighting.light_direction[i].w + 0.5);
         int kind = int(lighting.light_attenuation[i].w + 0.5);
@@ -274,7 +300,30 @@ void main() {
     frag_specular = vec3(0.0);
     frag_fog = 1.0;
     frag_uv_rect = vec4(-1e30, -1e30, 1e30, 1e30);
-    if (push.viewport.z > 0.5) {
+    if (kVertMode == 3) {
+        vec4 rect = vec4(in_normal.xy, in_normal.z, in_position.w);
+        frag_uv_rect = vec4(rect.xy * push.uv_transform.xy + push.uv_transform.zw,
+                            rect.zw * push.uv_transform.xy + push.uv_transform.zw);
+        vec2 ndc = vec2(in_position.x / push.viewport.x, in_position.y / push.viewport.y) * 2.0 - 1.0;
+        gl_Position = vec4(ndc, clamp(in_position.z / 65535.0, 0.0, 1.0), 1.0);
+    } else if (kVertMode == 1 || kVertMode == 2) {
+        if (kVertMode == 2) light_vertex(frag_color, frag_specular);
+        if (kVertFoldFog == 1) {
+            mediump float f = clamp((dot(push.view_z, vec4(in_position.xyz, 1.0)) + lighting.fog.x) * lighting.fog.y,
+                0.0, 1.0);
+            frag_color.rgb *= f;
+            frag_specular = lighting.fog_color.rgb * (1.0 - f);
+        } else if (kVertFoldFog == 2) {
+            mediump float f = clamp((dot(push.view_z, vec4(in_position.xyz, 1.0)) + lighting.fog.x) * lighting.fog.y,
+                0.0, 1.0);
+            frag_color.rgb = mix(lighting.fog_color.rgb, frag_color.rgb, f);
+        } else if (kVertFog) {
+            frag_fog = (dot(push.view_z, vec4(in_position.xyz, 1.0)) + lighting.fog.x) * lighting.fog.y;
+        }
+        vec4 clip = push.transform * vec4(in_position.xyz, 1.0);
+        clip.z = (clip.z + clip.w) * 0.5;
+        gl_Position = clip;
+    } else if (push.viewport.z > 0.5) {
         vec4 rect = vec4(in_normal.xy, in_normal.z, in_position.w);
         frag_uv_rect = vec4(rect.xy * push.uv_transform.xy + push.uv_transform.zw,
                             rect.zw * push.uv_transform.xy + push.uv_transform.zw);
@@ -286,13 +335,9 @@ void main() {
         if ((enables & 2) != 0) light_vertex(frag_color, frag_specular);
         // Fog runs linearly from 1 (clear) to 0 (fogged) with view-space z,
         // which is negative in front of the camera: (z + end) * scale.
-        if ((enables & 1) != 0)
+        if (kVertFog && (enables & 1) != 0)
             frag_fog = (dot(push.view_z, vec4(in_position.xyz, 1.0)) + lighting.fog.x) * lighting.fog.y;
         vec4 clip = push.transform * vec4(in_position.xyz, 1.0);
-        // PSP clip space follows OpenGL with z in [-w, w]; Vulkan clips against
-        // [0, w], so without this remap the near half of every frustum is lost.
-        // The PSP viewport's z scale and offset are folded into the Vulkan
-        // viewport's min/max depth, which expects this [0, 1] device z.
         clip.z = (clip.z + clip.w) * 0.5;
         gl_Position = clip;
     }

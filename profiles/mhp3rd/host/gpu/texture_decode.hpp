@@ -29,6 +29,9 @@ bool snapshot_texture(const GuestMemory &memory, const TextureState &texture, Te
 bool decode_snapshot(TextureSnapshot &snapshot, std::vector<std::uint32_t> &out);
 
 // Key that identifies the decoded contents of a texture for caching.
-[[nodiscard]] std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture);
+// `full_hash` hashes all bytes for textures <= 64 KiB (needed for 2D font
+// atlases updated one glyph at a time); false samples every 256 bytes.
+[[nodiscard]] std::uint64_t texture_key(
+    const GuestMemory &memory, const TextureState &texture, bool full_hash = true);
 
 } // namespace mhp3rd::gpu

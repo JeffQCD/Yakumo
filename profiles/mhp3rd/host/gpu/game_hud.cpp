@@ -206,14 +206,23 @@ bool tracing(const State &s) {
 // addiu sp, sp, -N before it, and where after that it saves ra.
 const Frame *frame_of(State &s, const psprecomp::GuestMemory &memory, std::uint32_t ra) {
     if (auto found = s.frames.find(ra); found != s.frames.end()) {
-        // Overlays replace code: the cached start must still hold what it did.
-        if (memory.load32(found->second.start) == found->second.start_word) return &found->second;
+        // Overlays replace code: the cached word must still match what was seen.
+        const std::uint32_t probe = found->second.start != 0u ? found->second.start : ((ra - 8u) & ~3u);
+        if (memory.contains(probe, 4u) && memory.load32(probe) == found->second.start_word)
+            return found->second.start != 0u ? &found->second : nullptr;
         s.frames.erase(found);
     }
     Frame frame{};
     std::uint32_t at = (ra - 8u) & ~3u;
     for (std::uint32_t steps = 0u;; at -= 4u, ++steps) {
-        if (steps == 4096u || !memory.contains(at, 4u)) return nullptr;
+        if (steps == 4096u || !memory.contains(at, 4u)) {
+            const std::uint32_t probe = (ra - 8u) & ~3u;
+            if (memory.contains(probe, 4u)) {
+                if (s.frames.size() > 4096u) s.frames.clear();
+                s.frames.emplace(ra, Frame{0u, 0u, ~0u, memory.load32(probe)});
+            }
+            return nullptr;
+        }
         const std::uint32_t word = memory.load32(at);
         if ((word >> 16u) == 0x27BDu && (word & 0x8000u) != 0u) {
             frame.start = at;

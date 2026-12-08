@@ -164,8 +164,17 @@ enum class NewPath : std::uint8_t {
     Coarse,
     Count
 };
+namespace detail {
+extern bool g_alternate_active;
+extern bool g_split_active;
+[[nodiscard]] bool alternate_off_slow(NewPath path);
+} // namespace detail
+
 // True while `path` is to take its old route this second.
-[[nodiscard]] bool alternate_off(NewPath path);
+[[nodiscard]] inline bool alternate_off(NewPath path) noexcept {
+    if (__builtin_expect(!detail::g_alternate_active, 1)) return false;
+    return detail::alternate_off_slow(path);
+}
 
 // MHP3RD_TRACE_RENDER: where the render thread's CPU time goes, as a
 // [render-split] line once a second in milliseconds per game frame. The parts
@@ -196,7 +205,9 @@ enum class Split : std::uint8_t {
     Writeback,
     Count
 };
-[[nodiscard]] bool split_enabled() noexcept;
+[[nodiscard]] inline bool split_enabled() noexcept {
+    return __builtin_expect(detail::g_split_active, 0);
+}
 [[nodiscard]] std::uint64_t split_ticks() noexcept;
 void add_split(Split kind, std::uint64_t ticks) noexcept;
 class SplitScope {

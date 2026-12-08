@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
@@ -12,6 +15,117 @@ inline bool opaque_pixels(const std::uint32_t *data, std::size_t count) {
     for (std::size_t i = 0u; i < count; ++i)
         if ((data[i] >> 24u) != 255u) return false;
     return true;
+}
+
+// Computes both whole-image opacity and an 8x8 spatial grid of minimum alpha
+// per block in a single pass at texture upload time (64 bytes per texture).
+// Allows opaque 3D draws sampling opaque sub-regions of a mixed alpha atlas
+// (e.g. walls/terrain sharing a sheet with foliage cutouts) to safely drop
+// `discard` and recover hardware Early-Z on TBDR GPUs (VideoCore VI V3D 4.2).
+inline void compute_alpha_grid_8x8(const std::uint32_t *data, std::uint32_t width, std::uint32_t height,
+    std::array<std::uint8_t, 64> &grid, bool &all_opaque) {
+    grid.fill(255u);
+    all_opaque = false;
+    if (data == nullptr || width == 0u || height == 0u) {
+        grid.fill(0u);
+        return;
+    }
+    std::uint8_t global_min = 255u;
+    for (std::uint32_t y = 0u; y < height; ++y) {
+        const std::uint32_t ty = (y * 8u) / height;
+        const std::uint32_t row_base = ty * 8u;
+        const std::uint32_t *row = data + static_cast<std::size_t>(y) * width;
+        for (std::uint32_t x = 0u; x < width; ++x) {
+            const auto a = static_cast<std::uint8_t>(row[x] >> 24u);
+            if (a < global_min) global_min = a;
+            const std::uint32_t tx = (x * 8u) / width;
+            std::uint8_t &cell = grid[row_base + tx];
+            if (a < cell) cell = a;
+        }
+    }
+    all_opaque = (global_min == 255u);
+}
+
+// Minimum alpha across the 8x8 tiles touched by [u0, u1] x [v0, v1], expanded
+// by +-1 texel for bilinear (VK_FILTER_LINEAR) safety. Handles clamp and repeat
+// conservatively; returns 0 if coordinates are non-finite.
+inline std::uint8_t region_min_alpha(const std::array<std::uint8_t, 64> &grid, std::uint32_t width,
+    std::uint32_t height, float u0, float u1, float v0, float v1, bool clamp_s, bool clamp_t) noexcept {
+    if (width == 0u || height == 0u || !std::isfinite(u0) || !std::isfinite(u1) || !std::isfinite(v0) ||
+        !std::isfinite(v1))
+        return 0u;
+    const float pad_u = 1.0f / static_cast<float>(width);
+    const float pad_v = 1.0f / static_cast<float>(height);
+    float su0 = u0 - pad_u;
+    float su1 = u1 + pad_u;
+    float sv0 = v0 - pad_v;
+    float sv1 = v1 + pad_v;
+
+    auto axis_mask = [](float a, float b, bool clamp) -> std::uint8_t {
+        if (clamp) {
+            a = std::clamp(a, 0.0f, 1.0f);
+            b = std::clamp(b, 0.0f, 1.0f);
+            const int t0 = std::clamp(static_cast<int>(a * 8.0f), 0, 7);
+            const int t1 = std::clamp(static_cast<int>(b * 8.0f), 0, 7);
+            std::uint8_t mask = 0u;
+            for (int t = t0; t <= t1; ++t) mask |= static_cast<std::uint8_t>(1u << t);
+            return mask;
+        }
+        if (b - a >= 1.0f) return 0xFFu;
+        const float fa = a - std::floor(a);
+        const float fb = b - std::floor(a);
+        const int t0 = std::clamp(static_cast<int>(fa * 8.0f), 0, 7);
+        if (fb < 1.0f) {
+            const int t1 = std::clamp(static_cast<int>(fb * 8.0f), 0, 7);
+            std::uint8_t mask = 0u;
+            for (int t = t0; t <= t1; ++t) mask |= static_cast<std::uint8_t>(1u << t);
+            return mask;
+        }
+        // Wraps across integer boundary: [t0..7] U [0..t1_wrap]
+        const int t1_wrap = std::clamp(static_cast<int>((fb - 1.0f) * 8.0f), 0, 7);
+        std::uint8_t mask = 0u;
+        for (int t = t0; t <= 7; ++t) mask |= static_cast<std::uint8_t>(1u << t);
+        for (int t = 0; t <= t1_wrap; ++t) mask |= static_cast<std::uint8_t>(1u << t);
+        return mask;
+    };
+
+    const std::uint8_t mx = axis_mask(su0, su1, clamp_s);
+    const std::uint8_t my = axis_mask(sv0, sv1, clamp_t);
+    std::uint8_t min_a = 255u;
+    for (std::uint32_t ty = 0u; ty < 8u; ++ty) {
+        if ((my & (1u << ty)) == 0u) continue;
+        const std::uint32_t base = ty * 8u;
+        for (std::uint32_t tx = 0u; tx < 8u; ++tx) {
+            if ((mx & (1u << tx)) == 0u) continue;
+            const std::uint8_t cell = grid[base + tx];
+            if (cell < min_a) {
+                min_a = cell;
+                if (min_a == 0u) return 0u;
+            }
+        }
+    }
+    return min_a;
+}
+
+// Conservative check for dropping `discard` (alpha_test) on a draw whose
+// fragment alpha is proven >= min_alpha / 255. Leaves a 3/255 safety margin
+// against perspective interpolation and FP16 (mediump) rounding.
+inline bool alpha_test_always_passes_for_min(
+    bool enabled, std::uint32_t function, std::uint32_t reference, std::uint32_t mask, std::uint32_t min_alpha) noexcept {
+    if (!enabled) return true;
+    if (mask != 255u || reference > 255u) return false;
+    switch (function) {
+    case 0u: // ALWAYS
+        return true;
+    case 3u: // NOTEQUAL
+        return reference == 0u && min_alpha >= 4u;
+    case 6u: // GREATER
+        return reference <= 250u && min_alpha >= reference + 3u;
+    case 7u: // GEQUAL
+        return reference <= 250u && min_alpha >= reference + 2u;
+    default:
+        return false;
+    }
 }
 
 // ge.vert uses global ambient alpha times the selected ambient material alpha

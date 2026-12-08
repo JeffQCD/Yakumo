@@ -340,6 +340,8 @@ private:
     bool raw_vertices_{};
     bool raw_also_decoded_{};
     bool full_skinning_span_{};
+    std::uint32_t last_probe_vtype_{0xFFFFFFFFu};
+    std::uint32_t last_probe_stride_{};
 };
 
 // Copies the game makes out of VRAM with the DMA controller, remembered for

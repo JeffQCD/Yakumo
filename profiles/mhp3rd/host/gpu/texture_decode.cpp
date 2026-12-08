@@ -477,7 +477,12 @@ bool decode_snapshot(TextureSnapshot &snapshot, std::vector<std::uint32_t> &out)
 // one word in every 256 bytes.
 constexpr std::uint32_t kFullKeyBytes = 64u * 1024u;
 
-std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture) {
+namespace {
+const bool kSampledTextureKeysEnv = std::getenv("MHP3RD_SAMPLED_TEXTURE_KEYS") != nullptr;
+const bool kFullTextureKeysEnv = std::getenv("MHP3RD_FULL_TEXTURE_KEYS") != nullptr;
+} // namespace
+
+std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture, bool full_hash) {
     // Address, layout and a sample of the contents: guest textures are often
     // rewritten in place, so the key has to notice changed pixels.
     std::uint64_t key = 0xCBF29CE484222325ull;
@@ -507,12 +512,38 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
                                                 : texture.width * texture.height;
     // Resolve the texture once; this runs for every textured draw.
     if (const std::uint8_t *data = memory.raw_pointer(texture.address, static_cast<std::size_t>(size) + 3u)) {
-        // MHP3RD_SAMPLED_TEXTURE_KEYS=1 samples small textures too, as before.
-        static const bool sampled = std::getenv("MHP3RD_SAMPLED_TEXTURE_KEYS") != nullptr;
-        if (size <= kFullKeyBytes && !sampled) {
-            // Small textures are read whole: the game's text atlas gains one
-            // glyph at a time, and a sample misses most of them. Four
-            // independent lanes keep this cheap.
+        // MHP3RD_SAMPLED_TEXTURE_KEYS=1 samples all textures;
+        // MHP3RD_FULL_TEXTURE_KEYS=1 forces full hashing on 3D textures too.
+        const bool do_full = (full_hash || kFullTextureKeysEnv) && !kSampledTextureKeysEnv && size <= kFullKeyBytes;
+        if (do_full) {
+            // Small 2D textures are read whole: the game's text atlas gains one
+            // glyph at a time, and a sample misses most of them.
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+            std::uint32_t c0 = static_cast<std::uint32_t>(key);
+            std::uint32_t c1 = static_cast<std::uint32_t>(key >> 32u);
+            std::uint32_t c2 = c0 ^ 0x9E3779B9u;
+            std::uint32_t c3 = c1 ^ 0xC2B2AE3Du;
+            std::uint32_t offset = 0;
+            for (; offset + 32u <= size; offset += 32u) {
+                std::uint64_t w0, w1, w2, w3;
+                std::memcpy(&w0, data + offset, 8u);
+                std::memcpy(&w1, data + offset + 8u, 8u);
+                std::memcpy(&w2, data + offset + 16u, 8u);
+                std::memcpy(&w3, data + offset + 24u, 8u);
+                c0 = __builtin_arm_crc32cd(c0, w0);
+                c1 = __builtin_arm_crc32cd(c1, w1);
+                c2 = __builtin_arm_crc32cd(c2, w2);
+                c3 = __builtin_arm_crc32cd(c3, w3);
+            }
+            for (; offset + 8u <= size; offset += 8u) {
+                std::uint64_t w;
+                std::memcpy(&w, data + offset, 8u);
+                c0 = __builtin_arm_crc32cd(c0, w);
+            }
+            for (; offset < size; ++offset) c1 = __builtin_arm_crc32cb(c1, data[offset]);
+            mix((static_cast<std::uint64_t>(c0) << 32u) | c1);
+            mix((static_cast<std::uint64_t>(c2) << 32u) | c3);
+#else
             std::uint64_t lanes[4] = {
                 key, key ^ 0x9E3779B97F4A7C15ull, key ^ 0xC2B2AE3D27D4EB4Full, key ^ 0x165667B19E3779F9ull};
             std::uint32_t offset = 0;
@@ -525,6 +556,7 @@ std::uint64_t texture_key(const GuestMemory &memory, const TextureState &texture
             }
             for (const std::uint64_t lane : lanes) mix(lane);
             for (; offset < size; ++offset) mix(data[offset]);
+#endif
         } else {
             for (std::uint32_t offset = 0; offset < size; offset += 256u) {
                 std::uint32_t word{};
