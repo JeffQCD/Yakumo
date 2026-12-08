@@ -252,7 +252,7 @@ constexpr std::uint32_t kFieldSize[4] = {0u, 1u, 2u, 4u};
 // computed by the same expressions in the same order as the general loop, so
 // the vertices are the same bit for bit (MHP3RD_CHECK_DECODE compares them).
 template <std::uint32_t WeightType, std::uint32_t NormalType, std::uint32_t PositionType, bool Gather = false>
-void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayout &layout, Vertex *out,
+bool decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayout &layout, Vertex *out,
     const float *bone_matrices, const std::uint16_t *indices) {
     constexpr std::uint32_t normal_size = kFieldSize[NormalType];
     constexpr std::uint32_t position_size = kFieldSize[PositionType];
@@ -271,6 +271,7 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
     const bool has_texcoord = layout.texcoord_offset != kNoField;
     const bool has_color = layout.color_offset != kNoField;
     const bool through_pos16 = (PositionType == 2u) && layout.through;
+    std::uint32_t color_and = 0xFFFFFFFFu;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint8_t *base = data + static_cast<std::size_t>(Gather ? indices[i] : i) * layout.stride;
         Vertex &vertex = out[i];
@@ -292,7 +293,9 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
         if (has_color) {
             const std::uint8_t *at = base + layout.color_offset;
             const std::uint32_t raw = color_type == 7u ? read_raw<std::uint32_t>(at) : read_raw<std::uint16_t>(at);
-            vertex.color = expand_color(raw, color_type);
+            const std::uint32_t col = expand_color(raw, color_type);
+            vertex.color = col;
+            color_and &= col;
         } else {
             vertex.color = 0xFFFFFFFFu;
         }
@@ -379,9 +382,10 @@ void decode_run(const std::uint8_t *data, std::uint32_t count, const VertexLayou
             }
         }
     }
+    return (color_and >> 24u) == 255u;
 }
 
-using DecodeRun = void (*)(
+using DecodeRun = bool (*)(
     const std::uint8_t *, std::uint32_t, const VertexLayout &, Vertex *, const float *, const std::uint16_t *);
 
 template <std::uint32_t WeightType, std::uint32_t NormalType, bool Gather = false>
@@ -423,7 +427,8 @@ inline bool sparse_decode_enabled() noexcept {
 // contiguous decoder. Raw GPU decoding, morphs and mirrored/noncontiguous RAM
 // retain their existing paths.
 bool decode_sparse_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t type, std::uint32_t span,
-    const std::vector<std::uint16_t> &selected, std::vector<Vertex> &out, const float *bones) {
+    const std::vector<std::uint16_t> &selected, NoInitVector<Vertex> &out, const float *bones,
+    bool *all_opaque_out = nullptr) {
     const auto weight = (type >> 9u) & 3u;
     const auto normal = (type >> 5u) & 3u;
     const auto position = (type >> 7u) & 3u;
@@ -438,12 +443,13 @@ bool decode_sparse_vertices(const GuestMemory &memory, std::uint32_t address, st
         format.texcoord_offset, format.color_offset, format.normal_offset, format.position_offset, format.stride, false,
         true};
     out.resize(selected.size());
-    gather[weight][normal][position](
+    const bool all_opaque = gather[weight][normal][position](
         data, static_cast<std::uint32_t>(selected.size()), layout, out.data(), bones, selected.data());
+    if (all_opaque_out != nullptr) *all_opaque_out = all_opaque;
     if (kCheckDecodeEnv) {
         static std::uint64_t checked{}, differed{};
         ++checked;
-        std::vector<Vertex> reference;
+        NoInitVector<Vertex> reference;
         decode_vertices(memory, address, type, span, reference, bones);
         for (std::size_t i = 0; i < selected.size(); ++i)
             if (selected[i] >= reference.size() || std::memcmp(&out[i], &reference[selected[i]], sizeof(Vertex))) {
@@ -485,7 +491,7 @@ VertexFormat vertex_format(std::uint32_t vertex_type) noexcept {
 }
 
 std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
-    std::uint32_t count, std::vector<Vertex> &out, const float *bone_matrices) {
+    std::uint32_t count, NoInitVector<Vertex> &out, const float *bone_matrices, bool *all_opaque_out) {
     // Field order is weights, texcoords, color, normal, position; every field is
     // aligned to its component size and the vertex to the largest of them.
     const std::uint32_t texcoord_type = vertex_type & 3u;
@@ -543,12 +549,13 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
         layout.through = through;
         layout.skinned = skinned;
         out.resize(count);
-        fast_run(data, count, layout, out.data(), bone_matrices, nullptr);
+        const bool all_opaque = fast_run(data, count, layout, out.data(), bone_matrices, nullptr);
+        if (all_opaque_out != nullptr) *all_opaque_out = all_opaque;
         if (!check_decode) return stride;
     }
     // MHP3RD_CHECK_DECODE: the fast run's vertices, compared below with the
     // general loop's.
-    static std::vector<Vertex> fast_copy;
+    static NoInitVector<Vertex> fast_copy;
     const bool compare = check_decode && fast_run != nullptr;
     if (compare) fast_copy = out;
     const auto load8 = [&](std::uint32_t at) -> std::uint8_t {
@@ -603,9 +610,10 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
 
     out.clear();
     out.reserve(count);
+    std::uint32_t color_and = 0xFFFFFFFFu;
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint32_t base = address + i * stride;
-        Vertex vertex{};
+        Vertex vertex{{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f}, 0xFFFFFFFFu, {0.0f, 0.0f, 0.0f}};
         if (texcoord_offset != 0xFFFFFFFFu) {
             // Texture coordinates are unsigned; reading them signed wrapped the
             // upper half of every 8- and 16-bit UV range to negative values.
@@ -618,6 +626,7 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
         if (color_offset != 0xFFFFFFFFu) {
             const std::uint32_t raw = color_component == 2u ? load16(base + color_offset) : load32(base + color_offset);
             vertex.color = expand_color(raw, color_type);
+            color_and &= vertex.color;
         }
         if (normal_offset != 0xFFFFFFFFu) {
             const std::uint32_t component = kComponentSize[normal_type];
@@ -672,6 +681,7 @@ std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, 
         }
         out.push_back(vertex);
     }
+    if (all_opaque_out != nullptr) *all_opaque_out = (color_and >> 24u) == 255u;
     if (compare) {
         static std::uint64_t checked = 0u;
         static std::uint64_t differed = 0u;
@@ -1005,10 +1015,13 @@ void GeState::handle_command(const GuestMemory &memory, std::uint32_t command, s
         if (command == kProjMatrixData) {
             if (projection_write_index_ < 16u) projection_[projection_write_index_] = value;
             ++projection_write_index_;
+            ++transform_version_;
         } else if (command == kWorldMatrixData) {
             store_3x4(world_, world_write_index_);
+            ++transform_version_;
         } else if (command == kViewMatrixData) {
             store_3x4(view_, view_write_index_);
+            ++transform_version_;
         } else if (command == kTexGenMatrixData) {
             store_3x4(texture_matrix_, texture_write_index_);
         } else {
@@ -1203,6 +1216,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
     call.fog = fog_;
     call.environment_version = environment_version_;
     call.material_version = material_version_;
+    call.transform_version = transform_version_;
     call.world = world_;
     call.view = view_;
     call.projection = projection_;
@@ -1298,6 +1312,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
             stride = probe;
         }
     }
+    call.decoded_vertices_opaque = true;
     if (call.raw_vertices == nullptr || raw_also_decoded_) {
         bool gathered = false;
         if (call.raw_vertices == nullptr && index_type != 0u && vertex_count > count * 2u && vertex_count <= 65536u &&
@@ -1307,7 +1322,7 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
             std::sort(decode_indices_.begin(), decode_indices_.end());
             decode_indices_.erase(std::unique(decode_indices_.begin(), decode_indices_.end()), decode_indices_.end());
             gathered = decode_sparse_vertices(memory, first_address, vertex_type_, vertex_count, decode_indices_,
-                call.vertices, bone_matrices_.data());
+                call.vertices, bone_matrices_.data(), &call.decoded_vertices_opaque);
             if (gathered) {
                 for (auto &index : call.indices)
                     index = static_cast<std::uint16_t>(
@@ -1317,8 +1332,8 @@ void GeState::draw_primitive(const GuestMemory &memory, std::uint32_t data) {
             }
         }
         if (!gathered)
-            stride = decode_vertices(
-                memory, first_address, vertex_type_, vertex_count, call.vertices, bone_matrices_.data());
+            stride = decode_vertices(memory, first_address, vertex_type_, vertex_count, call.vertices,
+                bone_matrices_.data(), &call.decoded_vertices_opaque);
     }
     if (split) perf::add_split(perf::Split::Decode, perf::split_ticks() - split_start);
     if (stride == 0u || (call.vertices.empty() && call.raw_vertices == nullptr)) return;
@@ -1366,6 +1381,7 @@ std::uint32_t GeState::execute(const GuestMemory &memory, std::uint32_t pc, std:
         identity(view_);
         identity(projection_);
         identity(texture_matrix_);
+        ++transform_version_;
     }
 
     const std::uint8_t *seg_ptr = nullptr;

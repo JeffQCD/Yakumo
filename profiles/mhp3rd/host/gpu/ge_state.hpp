@@ -5,6 +5,9 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <new>
+#include <utility>
 #include <vector>
 
 // Graphics Engine state machine: turns a PSP display list into draw calls with
@@ -12,6 +15,36 @@
 namespace mhp3rd::gpu {
 
 using psprecomp::GuestMemory;
+
+// Allocator adapter whose zero-arg construct() performs default-initialization
+// (a no-op for trivial PODs) instead of value-initialization (zero-fill),
+// eliminating multi-MB per-frame zero-fills on reused vertex/index buffers.
+template <typename T>
+struct NoInitAllocator : std::allocator<T> {
+    using Base = std::allocator<T>;
+    using Base::Base;
+
+    template <typename U>
+    struct rebind {
+        using other = NoInitAllocator<U>;
+    };
+
+    NoInitAllocator() noexcept = default;
+    template <typename U>
+    NoInitAllocator(const NoInitAllocator<U> &) noexcept {}
+
+    template <typename U>
+    void construct(U *ptr) noexcept {
+        ::new (static_cast<void *>(ptr)) U;
+    }
+    template <typename U, typename... Args>
+    void construct(U *ptr, Args &&...args) {
+        ::new (static_cast<void *>(ptr)) U(std::forward<Args>(args)...);
+    }
+};
+
+template <typename T>
+using NoInitVector = std::vector<T, NoInitAllocator<T>>;
 
 enum class PrimitiveType : std::uint8_t {
     Points = 0,
@@ -37,12 +70,13 @@ enum class TextureFormat : std::uint8_t {
     Dxt5 = 10,
 };
 
-// One decoded vertex in the format the backend consumes.
+// One decoded vertex in the exact byte layout of VulkanRenderer's GpuVertex
+// (40 bytes) so staging can memcpy directly without per-vertex field shuffling.
 struct Vertex {
-    std::array<float, 4> position{0.0f, 0.0f, 0.0f, 1.0f}; // object or screen space
-    std::array<float, 3> normal{};
-    std::array<float, 2> texcoord{};
-    std::uint32_t color{0xFFFFFFFFu};
+    std::array<float, 4> position; // object or screen space
+    std::array<float, 2> texcoord;
+    std::uint32_t color;
+    std::array<float, 3> normal;
 };
 
 struct TextureState {
@@ -158,9 +192,10 @@ struct FogState {
 // A draw call: decoded vertices plus the state they are drawn with.
 struct DrawCall {
     PrimitiveType primitive{};
-    std::vector<Vertex> vertices;
-    std::vector<std::uint16_t> indices; // empty when the draw is not indexed
-    bool through{};                     // vertices are already in screen space
+    NoInitVector<Vertex> vertices;
+    NoInitVector<std::uint16_t> indices; // empty when the draw is not indexed
+    bool through{};                      // vertices are already in screen space
+    bool decoded_vertices_opaque{true};  // true when all decoded vertices have alpha == 255
     TextureState texture;
     RenderTarget target;
     BlendState blend;
@@ -189,10 +224,11 @@ struct DrawCall {
     FogState fog;
     // Change counters: environment_version moves whenever a register behind
     // the lights, the global ambient colour or the fog parameters is written,
-    // material_version whenever one behind the material is. Equal versions
-    // mean equal state, so the renderer can skip rebuilding what it derived.
+    // material_version whenever one behind the material is, transform_version
+    // whenever world/view/projection changes.
     std::uint64_t environment_version{};
     std::uint64_t material_version{};
+    std::uint64_t transform_version{};
     std::array<float, 16> world{};
     std::array<float, 16> view{};
     std::array<float, 16> projection{};
@@ -342,6 +378,7 @@ private:
     bool full_skinning_span_{};
     std::uint32_t last_probe_vtype_{0xFFFFFFFFu};
     std::uint32_t last_probe_stride_{};
+    std::uint64_t transform_version_{1u};
 };
 
 // Copies the game makes out of VRAM with the DMA controller, remembered for
@@ -357,6 +394,7 @@ bool find_vram_copy(std::uint32_t address, std::uint32_t &source, std::uint32_t 
 // `bone_matrices`, when given, points at 8 consecutive 3x4 matrices (96 floats)
 // and skinned vertices are blended into their bones' space by their weights.
 std::uint32_t decode_vertices(const GuestMemory &memory, std::uint32_t address, std::uint32_t vertex_type,
-    std::uint32_t count, std::vector<Vertex> &out, const float *bone_matrices = nullptr);
+    std::uint32_t count, NoInitVector<Vertex> &out, const float *bone_matrices = nullptr,
+    bool *all_opaque_out = nullptr);
 
 } // namespace mhp3rd::gpu

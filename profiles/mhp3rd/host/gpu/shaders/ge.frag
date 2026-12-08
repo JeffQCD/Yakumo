@@ -26,6 +26,7 @@ const bool kFogEnabled = true;
 const bool kHasSpecular = true;
 const bool kClampUvRect = true;
 const int kAlphaFunc = -1;
+const int kAlphaRef = -1;
 #else
 // Specialization constants for V3D/TBDR shader slimming (-1 / true = dynamic fallback).
 // kTexMode: -1 dynamic, 0 none, 1 modulate, 2 decal, 3 blend, 4 replace, 5 sharp-bilinear dynamic.
@@ -34,6 +35,7 @@ layout(constant_id = 2) const bool kFogEnabled = true;
 layout(constant_id = 3) const bool kHasSpecular = true;
 layout(constant_id = 4) const bool kClampUvRect = true;
 layout(constant_id = 5) const int kAlphaFunc = -1;
+layout(constant_id = 6) const int kAlphaRef = -1;
 #endif
 
 layout(push_constant) uniform Push {
@@ -102,7 +104,7 @@ void main() {
         out_color = color;
         return;
     }
-    mediump float reference = push.texture_params.z * (1.0 / 255.0);
+    mediump float reference = (kAlphaRef >= 0 ? float(kAlphaRef) : push.texture_params.z) * (1.0 / 255.0);
     mediump float alpha = color.a;
     bool passed = true;
     if (kAlphaFunc >= 0) {

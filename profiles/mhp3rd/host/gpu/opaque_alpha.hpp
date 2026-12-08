@@ -46,6 +46,63 @@ inline void compute_alpha_grid_8x8(const std::uint32_t *data, std::uint32_t widt
     all_opaque = (global_min == 255u);
 }
 
+inline std::uint64_t alpha_grid_opaque_mask(const std::array<std::uint8_t, 64> &grid) noexcept {
+    std::uint64_t mask = 0u;
+    for (std::uint32_t i = 0u; i < 64u; ++i)
+        if (grid[i] == 255u) mask |= (std::uint64_t{1u} << i);
+    return mask;
+}
+
+// Fast O(1) bitmask check: returns true iff every cell in the 8x8 grid touched
+// by [u0, u1] x [v0, v1] (expanded by +-1 texel for bilinear safety) has alpha == 255.
+inline bool region_is_opaque_8x8(std::uint64_t opaque_mask, std::uint32_t width, std::uint32_t height, float u0,
+    float u1, float v0, float v1, bool clamp_s, bool clamp_t) noexcept {
+    if (opaque_mask == 0u || width == 0u || height == 0u || !std::isfinite(u0) || !std::isfinite(u1) ||
+        !std::isfinite(v0) || !std::isfinite(v1))
+        return false;
+    const float pad_u = 1.0f / static_cast<float>(width);
+    const float pad_v = 1.0f / static_cast<float>(height);
+    const float su0 = u0 - pad_u;
+    const float su1 = u1 + pad_u;
+    const float sv0 = v0 - pad_v;
+    const float sv1 = v1 + pad_v;
+
+    auto axis_mask = [](float a, float b, bool clamp) noexcept -> std::uint8_t {
+        if (clamp) {
+            a = std::clamp(a, 0.0f, 1.0f);
+            b = std::clamp(b, 0.0f, 1.0f);
+            const int t0 = std::clamp(static_cast<int>(a * 8.0f), 0, 7);
+            const int t1 = std::clamp(static_cast<int>(b * 8.0f), 0, 7);
+            return static_cast<std::uint8_t>(((1u << (t1 - t0 + 1)) - 1u) << t0);
+        }
+        if (b - a >= 1.0f) return 0xFFu;
+        const float fa_base = std::floor(a);
+        const float fa = a - fa_base;
+        const float fb = b - fa_base;
+        const int t0 = std::clamp(static_cast<int>(fa * 8.0f), 0, 7);
+        if (fb < 1.0f) {
+            const int t1 = std::clamp(static_cast<int>(fb * 8.0f), 0, 7);
+            return static_cast<std::uint8_t>(((1u << (t1 - t0 + 1)) - 1u) << t0);
+        }
+        const int t1_wrap = std::clamp(static_cast<int>((fb - 1.0f) * 8.0f), 0, 7);
+        const std::uint8_t hi = static_cast<std::uint8_t>(0xFFu << t0);
+        const std::uint8_t lo = static_cast<std::uint8_t>((1u << (t1_wrap + 1)) - 1u);
+        return static_cast<std::uint8_t>(hi | lo);
+    };
+
+    const std::uint8_t mx = axis_mask(su0, su1, clamp_s);
+    const std::uint8_t my = axis_mask(sv0, sv1, clamp_t);
+    // Spread bit i of my into byte i (0xFF per selected row).
+    std::uint64_t row_bits = my;
+    row_bits = (row_bits | (row_bits << 28u)) & 0x0000000F0000000FULL;
+    row_bits = (row_bits | (row_bits << 14u)) & 0x0003000300030003ULL;
+    row_bits = (row_bits | (row_bits << 7u)) & 0x0101010101010101ULL;
+    const std::uint64_t row_mask = row_bits * 0xFFULL;
+    const std::uint64_t col_mask = static_cast<std::uint64_t>(mx) * 0x0101010101010101ULL;
+    const std::uint64_t touched = row_mask & col_mask;
+    return (opaque_mask & touched) == touched;
+}
+
 // Minimum alpha across the 8x8 tiles touched by [u0, u1] x [v0, v1], expanded
 // by +-1 texel for bilinear (VK_FILTER_LINEAR) safety. Handles clamp and repeat
 // conservatively; returns 0 if coordinates are non-finite.

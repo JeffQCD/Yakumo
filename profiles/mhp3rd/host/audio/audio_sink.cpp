@@ -24,8 +24,9 @@ namespace {
 // ~186 ms. Long enough that a slow guest frame does not underrun, short enough
 // that the guest's audio never lags visibly behind what is on screen.
 constexpr std::size_t kRingFrames = 8192u;
-// The device is kept two guest buffers ahead of the write cursor.
-constexpr std::size_t kPrebufferFrames = 2048u;
+// The device is kept ~69 ms ahead of the write cursor (gives dynamic rate control
+// room to absorb brief frame dips without underrunning or audible lag).
+constexpr std::size_t kPrebufferFrames = 3072u;
 
 [[nodiscard]] std::int16_t saturate(std::int32_t value) noexcept {
     return static_cast<std::int16_t>(std::clamp(value, -32768, 32767));
@@ -118,22 +119,35 @@ struct AudioSink::Impl {
 
     float gain{1.0f};
     bool window_focused{true};
+    float rate_ratio{1.0f};
+    float applied_rate_ratio{1.0f};
+    std::int16_t last_left{};
+    std::int16_t last_right{};
 #if defined(MHP3RD_HAS_SDL_AUDIO)
     SDL_AudioStream *stream{};
 #endif
 
     // Takes `count` frames off the front of the ring into `out` (which may be
     // null when nobody is listening), zeroing them so the next lap starts
-    // clean. Frames past `write_end` were never written and come out silent.
+    // clean. Frames past `write_end` smoothly decay toward zero to avoid pops.
     void retire(std::size_t count, std::int16_t *out, bool played) {
         const std::uint64_t available = write_end > read_position ? write_end - read_position : 0u;
         const std::uint64_t silent = count > available ? count - available : 0u;
         for (std::size_t frame = 0; frame < count; ++frame) {
             const std::size_t slot = static_cast<std::size_t>((read_position + frame) % kRingFrames) * kChannels;
-            const std::int16_t left = ring[slot];
-            const std::int16_t right = ring[slot + 1u];
+            std::int16_t left = ring[slot];
+            std::int16_t right = ring[slot + 1u];
             ring[slot] = 0;
             ring[slot + 1u] = 0;
+            if (frame < available) {
+                last_left = left;
+                last_right = right;
+            } else {
+                last_left = static_cast<std::int16_t>((static_cast<std::int32_t>(last_left) * 15) / 16);
+                last_right = static_cast<std::int16_t>((static_cast<std::int32_t>(last_right) * 15) / 16);
+                left = last_left;
+                right = last_right;
+            }
             if (out != nullptr) {
                 out[frame * kChannels] = left;
                 out[frame * kChannels + 1u] = right;
@@ -185,6 +199,18 @@ void SDLCALL feed_device(void *user, SDL_AudioStream *stream, int additional, in
     std::lock_guard<std::mutex> guard(impl->lock);
     impl->scratch.resize(frames * kChannels);
     impl->retire(frames, impl->scratch.data(), true);
+    if (impl->write_end > 0u) {
+        const std::uint64_t avail = impl->write_end > impl->read_position ? impl->write_end - impl->read_position : 0u;
+        const float err = std::clamp(
+            (static_cast<float>(avail) - static_cast<float>(kPrebufferFrames)) / static_cast<float>(kPrebufferFrames),
+            -1.0f, 1.0f);
+        const float wanted = std::clamp(1.0f + err * 0.03f, 0.97f, 1.03f);
+        impl->rate_ratio += (wanted - impl->rate_ratio) * 0.10f;
+        if (std::fabs(impl->rate_ratio - impl->applied_rate_ratio) >= 0.001f) {
+            impl->applied_rate_ratio = impl->rate_ratio;
+            SDL_SetAudioStreamFrequencyRatio(stream, impl->applied_rate_ratio);
+        }
+    }
     SDL_PutAudioStreamData(stream, impl->scratch.data(), static_cast<int>(frames * kChannels * 2u));
 }
 #endif
